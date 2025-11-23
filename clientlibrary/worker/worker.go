@@ -48,9 +48,9 @@ import (
 	par "github.com/vmware/vmware-go-kcl/clientlibrary/partition"
 )
 
-// Worker is the high level class that Kinesis applications use to start processing data. It initializes and oversees
-// different components (e.g. syncing shard and lease information, tracking shard assignments, and processing data from
-// the shards).
+//Worker is the high level class that Kinesis applications use to start processing data. It initializes and oversees
+//different components (e.g. syncing shard and lease information, tracking shard assignments, and processing data from
+//the shards).
 type Worker struct {
 	streamName  string
 	regionName  string
@@ -71,9 +71,6 @@ type Worker struct {
 
 	shardStatus          map[string]*par.ShardStatus
 	shardStealInProgress bool
-
-	// configMutex protects dynamic updates to kclConfig fields (EnableManualShardMapping, ShardToWorkerMapping)
-	configMutex sync.RWMutex
 }
 
 // NewWorker constructs a Worker instance for processing Kinesis stream data.
@@ -274,19 +271,6 @@ func (w *Worker) eventLoop() {
 			log.Infof("Found %d shards", foundShards)
 		}
 
-		// Read dynamic configuration once per iteration to ensure consistency
-		w.configMutex.RLock()
-		manualMappingEnabled := w.kclConfig.EnableManualShardMapping
-		var shardMapping map[string]string
-		if manualMappingEnabled {
-			// Create a copy of the mapping for this iteration
-			shardMapping = make(map[string]string, len(w.kclConfig.ShardToWorkerMapping))
-			for k, v := range w.kclConfig.ShardToWorkerMapping {
-				shardMapping[k] = v
-			}
-		}
-		w.configMutex.RUnlock()
-
 		// Count the number of leases held by this worker excluding the processed shard
 		counter := 0
 		for _, shard := range w.shardStatus {
@@ -301,20 +285,6 @@ func (w *Worker) eventLoop() {
 				// already owner of the shard
 				if shard.GetLeaseOwner() == w.workerID {
 					continue
-				}
-
-				// In manual mapping mode, only process shards explicitly mapped to this worker
-				if manualMappingEnabled {
-					mappedWorkerID, isMapped := shardMapping[shard.ID]
-					if !isMapped {
-						log.Debugf("Shard %s is not mapped to any worker, skipping", shard.ID)
-						continue
-					}
-					if mappedWorkerID != w.workerID {
-						log.Debugf("Shard %s is mapped to worker %s, but this is worker %s, skipping", shard.ID, mappedWorkerID, w.workerID)
-						continue
-					}
-					log.Debugf("Shard %s is mapped to this worker %s, attempting to acquire lease", shard.ID, w.workerID)
 				}
 
 				err := w.checkpointer.FetchCheckpoint(shard)
@@ -332,9 +302,23 @@ func (w *Worker) eventLoop() {
 					continue
 				}
 
+				// Skip sticky shards (sticky=10) that are assigned to other workers
+				// Sticky shards are pinned and cannot be acquired by other workers
+				// BUT allow the current worker to renew its own sticky shard leases
+				if shard.GetSticky() == 10 && shard.GetLeaseOwner() != "" && shard.GetLeaseOwner() != w.workerID {
+					log.Debugf("Shard %s is sticky and assigned to worker %s, skipping", shard.ID, shard.GetLeaseOwner())
+					continue
+				}
+
+				// Skip shards marked for release (sticky=20) - no worker should acquire these
+				if shard.GetSticky() == 20 {
+					log.Debugf("Shard %s has sticky=20 (release signal), skipping acquisition", shard.ID)
+					continue
+				}
+
 				var stealShard bool
-				// Lease stealing is disabled when manual shard mapping is enabled
-				if w.kclConfig.EnableLeaseStealing && !manualMappingEnabled && shard.ClaimRequest != "" {
+				// Lease stealing logic
+				if w.kclConfig.EnableLeaseStealing && shard.ClaimRequest != "" {
 					upcomingStealingInterval := time.Now().UTC().Add(time.Duration(w.kclConfig.LeaseStealingIntervalMillis) * time.Millisecond)
 					if shard.GetLeaseTimeout().Before(upcomingStealingInterval) && !shard.IsClaimRequestExpired(w.kclConfig) {
 						if shard.ClaimRequest == w.workerID {
@@ -375,8 +359,8 @@ func (w *Worker) eventLoop() {
 			}
 		}
 
-		// Skip automatic rebalancing when manual shard mapping is enabled
-		if w.kclConfig.EnableLeaseStealing && !manualMappingEnabled {
+		// Automatic rebalancing with lease stealing
+		if w.kclConfig.EnableLeaseStealing {
 			err = w.rebalance()
 			if err != nil {
 				log.Warnf("Error in rebalance: %+v", err)
@@ -464,11 +448,39 @@ func (w *Worker) rebalance() error {
 	}
 
 	// Steal a random shard from the worker with the most shards
+	// Filter out sticky shards (sticky=10 and sticky=20) as they cannot be stolen
+	var eligibleShards []*par.ShardStatus
+	for _, shard := range workers[workerSteal] {
+		// Check if shard still exists in shardStatus (could have been deleted by syncShard)
+		shardStatus, exists := w.shardStatus[shard.ID]
+		if !exists {
+			log.Debugf("Shard %s no longer exists in shardStatus, skipping", shard.ID)
+			continue
+		}
+
+		// Skip shards with sticky=10 (pinned to their worker) or sticky=20 (marked for release)
+		if shardStatus.GetSticky() != 10 && shardStatus.GetSticky() != 20 {
+			eligibleShards = append(eligibleShards, shard)
+		}
+	}
+
+	if len(eligibleShards) == 0 {
+		log.Debugf("All shards from worker %s are sticky, cannot steal any. workerID: %s", workerSteal, w.workerID)
+		return nil
+	}
+
 	w.shardStealInProgress = true
-	rnd, _ := rand.Int(rand.Reader, big.NewInt(int64(len(workers[workerSteal]))))
+	rnd, _ := rand.Int(rand.Reader, big.NewInt(int64(len(eligibleShards))))
 	randIndex := int(rnd.Int64())
-	shardToSteal := workers[workerSteal][randIndex]
-	log.Debugf("Stealing shard %s from %s", shardToSteal, workerSteal)
+	shardToSteal := eligibleShards[randIndex]
+	log.Debugf("Stealing shard %s from %s", shardToSteal.ID, workerSteal)
+
+	// Check again if shard still exists before claiming (could have been deleted by syncShard)
+	if _, exists := w.shardStatus[shardToSteal.ID]; !exists {
+		log.Debugf("Shard %s no longer exists in shardStatus, cannot claim", shardToSteal.ID)
+		w.shardStealInProgress = false
+		return nil
+	}
 
 	err = w.checkpointer.ClaimShard(w.shardStatus[shardToSteal.ID], w.workerID)
 	if err != nil {
@@ -550,54 +562,4 @@ func (w *Worker) syncShard() error {
 	}
 
 	return nil
-}
-
-// UpdateShardMapping dynamically updates the shard-to-worker mapping at runtime.
-// This allows adding new workers or reassigning shards without restarting existing workers.
-// The changes will be picked up in the next event loop iteration.
-//
-// Example usage:
-//
-//	worker.UpdateShardMapping(map[string]string{
-//	    "shardId-000000000000": "worker-1",
-//	    "shardId-000000000001": "worker-2",
-//	})
-//
-// To disable manual mapping, pass nil:
-//
-//	worker.UpdateShardMapping(nil)
-func (w *Worker) UpdateShardMapping(shardToWorkerMapping map[string]string) {
-	log := w.kclConfig.Logger
-	w.configMutex.Lock()
-	defer w.configMutex.Unlock()
-
-	if shardToWorkerMapping == nil {
-		// Update map first, then flag to ensure atomic consistency
-		w.kclConfig.ShardToWorkerMapping = make(map[string]string)
-		w.kclConfig.EnableManualShardMapping = false
-		log.Infof("Manual shard mapping disabled, falling back to automatic mode")
-	} else {
-		// Create a new map to avoid race conditions
-		newMapping := make(map[string]string, len(shardToWorkerMapping))
-		for shardID, workerID := range shardToWorkerMapping {
-			newMapping[shardID] = workerID
-		}
-		// Update map first, then flag to ensure atomic consistency
-		w.kclConfig.ShardToWorkerMapping = newMapping
-		w.kclConfig.EnableManualShardMapping = true
-		log.Infof("Shard mapping updated: %d shards mapped", len(newMapping))
-	}
-}
-
-// GetShardMapping returns the current shard-to-worker mapping (thread-safe read).
-func (w *Worker) GetShardMapping() map[string]string {
-	w.configMutex.RLock()
-	defer w.configMutex.RUnlock()
-
-	// Return a copy to prevent external modifications
-	result := make(map[string]string, len(w.kclConfig.ShardToWorkerMapping))
-	for shardID, workerID := range w.kclConfig.ShardToWorkerMapping {
-		result[shardID] = workerID
-	}
-	return result
 }

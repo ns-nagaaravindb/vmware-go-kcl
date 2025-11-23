@@ -99,8 +99,6 @@ func NewKinesisClientLibConfigWithCredentials(applicationName, streamName, regio
 		LeaseStealingIntervalMillis:                      DefaultLeaseStealingIntervalMillis,
 		LeaseStealingClaimTimeoutMillis:                  DefaultLeaseStealingClaimTimeoutMillis,
 		LeaseSyncingTimeIntervalMillis:                   DefaultLeaseSyncingIntervalMillis,
-		EnableManualShardMapping:                         DefaultEnableManualShardMapping,
-		ShardToWorkerMapping:                             make(map[string]string),
 		Logger:                                           logger.GetDefaultLogger(),
 	}
 }
@@ -260,20 +258,5 @@ func (c *KinesisClientLibConfiguration) WithLeaseStealingIntervalMillis(leaseSte
 
 func (c *KinesisClientLibConfiguration) WithLeaseSyncingIntervalMillis(leaseSyncingIntervalMillis int) *KinesisClientLibConfiguration {
 	c.LeaseSyncingTimeIntervalMillis = leaseSyncingIntervalMillis
-	return c
-}
-
-// WithManualShardMapping enables manual shard-to-worker mapping mode and sets the mapping.
-// When enabled, workers will only process shards explicitly mapped to them.
-// Automatic rebalancing and lease stealing will be disabled in this mode.
-// Example: WithManualShardMapping(map[string]string{"shardId-000000000000": "worker-1", "shardId-000000000001": "worker-2"})
-func (c *KinesisClientLibConfiguration) WithManualShardMapping(shardToWorkerMapping map[string]string) *KinesisClientLibConfiguration {
-	if shardToWorkerMapping == nil {
-		c.EnableManualShardMapping = false
-		c.ShardToWorkerMapping = make(map[string]string)
-	} else {
-		c.EnableManualShardMapping = true
-		c.ShardToWorkerMapping = shardToWorkerMapping
-	}
 	return c
 }
