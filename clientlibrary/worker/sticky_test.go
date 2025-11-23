@@ -136,6 +136,30 @@ func TestStickyShardBehavior(t *testing.T) {
 			shouldSkip:    false,
 			description:   "Should not skip shard with sticky < 10",
 		},
+		{
+			name:          "Sticky=20, no assignment",
+			stickyValue:   20,
+			assignedTo:    "",
+			currentWorker: "worker-1",
+			shouldSkip:    true,
+			description:   "Should skip sticky=20 shard (release signal), even if unassigned",
+		},
+		{
+			name:          "Sticky=20, assigned to current worker",
+			stickyValue:   20,
+			assignedTo:    "worker-1",
+			currentWorker: "worker-1",
+			shouldSkip:    true,
+			description:   "Should skip sticky=20 shard (release signal), even if assigned to current worker",
+		},
+		{
+			name:          "Sticky=20, assigned to other worker",
+			stickyValue:   20,
+			assignedTo:    "worker-other",
+			currentWorker: "worker-1",
+			shouldSkip:    true,
+			description:   "Should skip sticky=20 shard (release signal)",
+		},
 	}
 
 	for _, tt := range tests {
@@ -148,7 +172,10 @@ func TestStickyShardBehavior(t *testing.T) {
 			shard.SetSticky(tt.stickyValue)
 
 			// Simulate the logic in eventLoop
-			shouldSkip := shard.GetSticky() == 10 && shard.GetLeaseOwner() != "" && shard.GetLeaseOwner() != tt.currentWorker
+			// sticky=10: skip if assigned to other worker
+			// sticky=20: always skip
+			shouldSkip := (shard.GetSticky() == 10 && shard.GetLeaseOwner() != "" && shard.GetLeaseOwner() != tt.currentWorker) ||
+				shard.GetSticky() == 20
 
 			if shouldSkip != tt.shouldSkip {
 				t.Errorf("%s: Expected shouldSkip=%v, got shouldSkip=%v", tt.description, tt.shouldSkip, shouldSkip)
@@ -159,10 +186,10 @@ func TestStickyShardBehavior(t *testing.T) {
 
 func TestStickyShardRebalancing(t *testing.T) {
 	tests := []struct {
-		name              string
-		shards            []*par.ShardStatus
-		expectedEligible  int
-		description       string
+		name             string
+		shards           []*par.ShardStatus
+		expectedEligible int
+		description      string
 	}{
 		{
 			name: "All shards are non-sticky",
@@ -175,14 +202,24 @@ func TestStickyShardRebalancing(t *testing.T) {
 			description:      "All non-sticky shards should be eligible for stealing",
 		},
 		{
-			name: "All shards are sticky",
+			name: "All shards are sticky=10",
 			shards: []*par.ShardStatus{
 				{ID: "shard-1", Sticky: 10, Mux: &sync.RWMutex{}},
 				{ID: "shard-2", Sticky: 10, Mux: &sync.RWMutex{}},
 				{ID: "shard-3", Sticky: 10, Mux: &sync.RWMutex{}},
 			},
 			expectedEligible: 0,
-			description:      "No sticky shards should be eligible for stealing",
+			description:      "No sticky=10 shards should be eligible for stealing",
+		},
+		{
+			name: "All shards are sticky=20",
+			shards: []*par.ShardStatus{
+				{ID: "shard-1", Sticky: 20, Mux: &sync.RWMutex{}},
+				{ID: "shard-2", Sticky: 20, Mux: &sync.RWMutex{}},
+				{ID: "shard-3", Sticky: 20, Mux: &sync.RWMutex{}},
+			},
+			expectedEligible: 0,
+			description:      "No sticky=20 shards should be eligible for stealing",
 		},
 		{
 			name: "Mixed sticky and non-sticky shards",
@@ -195,6 +232,18 @@ func TestStickyShardRebalancing(t *testing.T) {
 			expectedEligible: 2,
 			description:      "Only non-sticky shards should be eligible",
 		},
+		{
+			name: "Mixed sticky=10, sticky=20, and normal shards",
+			shards: []*par.ShardStatus{
+				{ID: "shard-1", Sticky: 10, Mux: &sync.RWMutex{}},
+				{ID: "shard-2", Sticky: 20, Mux: &sync.RWMutex{}},
+				{ID: "shard-3", Sticky: 0, Mux: &sync.RWMutex{}},
+				{ID: "shard-4", Sticky: -1, Mux: &sync.RWMutex{}},
+				{ID: "shard-5", Sticky: 20, Mux: &sync.RWMutex{}},
+			},
+			expectedEligible: 2,
+			description:      "Only non-sticky shards should be eligible (excluding both 10 and 20)",
+		},
 	}
 
 	for _, tt := range tests {
@@ -202,7 +251,7 @@ func TestStickyShardRebalancing(t *testing.T) {
 			// Simulate the logic in rebalance()
 			var eligibleShards []*par.ShardStatus
 			for _, shard := range tt.shards {
-				if shard.GetSticky() != 10 {
+				if shard.GetSticky() != 10 && shard.GetSticky() != 20 {
 					eligibleShards = append(eligibleShards, shard)
 				}
 			}

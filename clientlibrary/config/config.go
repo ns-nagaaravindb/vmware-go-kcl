@@ -134,9 +134,6 @@ const (
 
 	// Number of milliseconds to wait before syncing with lease table (dynamodDB)
 	DefaultLeaseSyncingIntervalMillis = 60000
-
-	// Manual shard mapping defaults to false for backwards compatibility.
-	DefaultEnableManualShardMapping = false
 )
 
 type (
@@ -284,17 +281,6 @@ type (
 
 		// LeaseSyncingTimeInterval The number of milliseconds to wait before syncing with lease table (dynamoDB)
 		LeaseSyncingTimeIntervalMillis int
-
-		// EnableManualShardMapping enables manual shard-to-worker mapping mode.
-		// When enabled, workers will only process shards explicitly mapped to them via ShardToWorkerMapping.
-		// Automatic rebalancing and lease stealing will be disabled in this mode.
-		EnableManualShardMapping bool
-
-		// ShardToWorkerMapping maps shard IDs to worker IDs for manual shard assignment.
-		// Format: map[shardID]workerID
-		// Example: map[string]string{"shardId-000000000000": "worker-1", "shardId-000000000001": "worker-2"}
-		// Only used when EnableManualShardMapping is true.
-		ShardToWorkerMapping map[string]string
 	}
 )
 
